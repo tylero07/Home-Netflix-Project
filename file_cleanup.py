@@ -2,6 +2,8 @@
 import os
 import re
 import csv
+import hashlib
+import stat
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -240,20 +242,43 @@ def write_quality_csv(rows: List[Dict[str, str]], out_path: Path) -> None:
             w.writerow(r)
 
 
-def group_duplicates_by_name_size(files: List[Path]) -> Dict[Tuple[str, int], List[Path]]:
-    """
-    Fast duplicate grouping: (lower_name, size_bytes).
-    This catches obvious dupes like "movie.mkv" and "movie.mkv (1)" that are same size.
-    """
-    groups: Dict[Tuple[str, int], List[Path]] = {}
-    for p in files:
+def file_signature(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def group_duplicates_by_sha256(files: List[Path]) -> Dict[Tuple[int, str], List[Path]]:
+    """Hash same-size candidates in chunks and report matching full digests."""
+    by_size = {}
+    groups: Dict[Tuple[int, str], List[Path]] = {}
+    for path in sorted({p.absolute() for p in files}):
         try:
-            size = p.stat().st_size
-        except Exception:
+            info = path.lstat()
+        except OSError as error:
+            print(f"Skipped {path}: {error}")
             continue
-        key = (normalize_dupe_name(p.name), size)
-        groups.setdefault(key, []).append(p)
-    return {k: v for k, v in groups.items() if len(v) > 1}
+        if stat.S_ISREG(info.st_mode):
+            by_size.setdefault(info.st_size, []).append((path, file_signature(info)))
+
+    for size, candidates in by_size.items():
+        if len(candidates) < 2:
+            continue
+        for path, signature in candidates:
+            digest = hashlib.sha256()
+            try:
+                with path.open("rb") as stream:
+                    if file_signature(os.fstat(stream.fileno())) != signature:
+                        raise OSError("File changed before hashing")
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                    if (file_signature(os.fstat(stream.fileno())) != signature
+                            or file_signature(path.lstat()) != signature):
+                        raise OSError("File changed while hashing")
+            except OSError as error:
+                print(f"Skipped {path}: {error}")
+                continue
+            groups.setdefault((size, digest.hexdigest()), []).append(path)
+    return {key: paths for key, paths in groups.items() if len(paths) > 1}
+
 
 def interactive_variant_review(variant_groups: Dict[str, List[Path]]) -> None:
     keys = sorted(variant_groups.keys())
@@ -321,67 +346,17 @@ def group_variants_by_name(files: List[Path]) -> Dict[str, List[Path]]:
         groups[k] = sorted(items, key=lambda x: x.stat().st_size, reverse=True)
     return groups
 
-def interactive_duplicate_review(dupe_groups: Dict[Tuple[str, int], List[Path]]) -> None:
-    """
-    One group at a time:
-      k = keep all
-      d = delete selected
-      s = stop
-    """
-    keys = list(dupe_groups.keys())
-    keys.sort(key=lambda k: k[0])
-
-    for key in keys:
-        name, size = key
-        items = dupe_groups[key]
-
+def interactive_duplicate_review(dupe_groups: Dict[Tuple[int, str], List[Path]]) -> None:
+    for (size, digest), items in sorted(dupe_groups.items()):
         clear_screen()
-        print(colorize("Duplicate group:", C_YELLOW))
-        print(f"Name: {name}")
-        print(f"Size: {size} bytes")
-        print("\nFiles:")
-        for i, p in enumerate(items, start=1):
-            print(f"  {i}) {p}")
-
-        print("\nActions:")
-        print("  k) keep all (skip)")
-        print("  d) delete one or more")
-        print("  s) stop")
-
-        choice = input("Select action: ").strip().lower()
-        if choice == "s":
+        print(f"Exact duplicate group ({size} bytes)")
+        print(f"SHA-256 {digest}")
+        for path in items:
+            print(f"  {path}")
+        if input("Press Enter for next group or s to stop: ").strip().lower() == "s":
             return
-        if choice == "k":
-            continue
-        if choice == "d":
-            sel = input("Enter numbers to delete (e.g. 2 3), or b to back: ").strip().lower()
-            if sel == "b":
-                continue
-            nums = []
-            for tok in sel.split():
-                if tok.isdigit():
-                    nums.append(int(tok))
-            nums = sorted(set(n for n in nums if 1 <= n <= len(items)), reverse=True)
-            if not nums:
-                input("No valid selections. (enter)")
-                continue
 
-            confirm = input("Type YES to delete selected: ").strip()
-            if confirm != "YES":
-                input("Cancelled. (enter)")
-                continue
 
-            for n in nums:
-                target = items[n-1]
-                try:
-                    target.unlink()
-                    print(colorize(f"Deleted: {target}", C_RED))
-                except Exception as e:
-                    print(colorize(f"Failed to delete {target}: {e}", C_RED))
-            input("\nDone. (enter)")
-        else:
-            input("Invalid choice. (enter)")
-            
 COPY_TAIL_RE = re.compile(r"\s*(\(\d+\)|copy|duplicate|dup)\s*$", re.IGNORECASE)
 
 DUPE_SUFFIX_RE = re.compile(
@@ -484,8 +459,8 @@ def print_menu(source: Optional[Path]) -> None:
     print("1) Set SOURCE (manual / browse)")
     print("2) Cleanup trash (.DS_Store / ._*)")
     print("3) Generate quality report (color + CSV)")
-    print("4) Duplicates report (same name + same size)")
-    print("5) Review duplicates (interactive delete)")
+    print("4) Exact duplicates report (SHA-256)")
+    print("5) View exact duplicate groups")
     print("6) Variants report (same name, different sizes)")
     print("7) Review variants (interactive delete)")
     print("8) Exit")
@@ -508,7 +483,7 @@ def is_sample_path(p: Path) -> bool:
 def main():
     source: Optional[Path] = None
     last_quality_rows: List[Dict[str, str]] = []
-    last_dupes: Dict[Tuple[str, int], List[Path]] = {}
+    last_dupes: Dict[Tuple[int, str], List[Path]] = {}
     last_variants: Dict[str, List[Path]] = {}
 
     while True:
@@ -634,17 +609,17 @@ def main():
                 input("Set SOURCE first. (enter)")
                 continue
             files = collect_media(source)
-            dupes = group_duplicates_by_name_size(files)
+            dupes = group_duplicates_by_sha256(files)
             last_dupes = dupes
 
-            out_csv = (Path.cwd() / "reports" / "duplicates_name_size.csv").resolve()
+            out_csv = (Path.cwd() / "reports" / "duplicates_sha256.csv").resolve()
             out_csv.parent.mkdir(parents=True, exist_ok=True)
 
             with out_csv.open("w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
-                w.writerow(["name", "size_bytes", "count", "paths"])
-                for (name, size), paths in sorted(dupes.items(), key=lambda x: x[0][0]):
-                    w.writerow([name, size, len(paths), " | ".join(str(p) for p in paths)])
+                w.writerow(["size_bytes", "sha256", "count", "paths"])
+                for (size, digest), paths in sorted(dupes.items()):
+                    w.writerow([size, digest, len(paths), " | ".join(str(p) for p in paths)])
 
             input(f"Found {len(dupes)} duplicate groups.\nCSV: {out_csv}\n(enter)")
 
